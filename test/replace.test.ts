@@ -180,12 +180,12 @@ describe('syncRecords against a fake ClouDNS', () => {
   })
 
   test('a record added by hand is reported, not deleted, and the other exports still sync', async () => {
-    const byHand = record('5', 'dev', 'ALIAS', 'd309.cloudfront.net')
+    const byHand = record('5', 'dev', 'ALIAS', 'd111111abcdef8.cloudfront.net')
     setup([byHand, OLD_ALIAS])
-    await expect(syncRecords('user', 'pw', [desired('CNAME', 'dev', 'd309.cloudfront.net'), desired('CNAME', 'api', API)], '300', false, true)).rejects.toThrow(
+    await expect(syncRecords('user', 'pw', [desired('CNAME', 'dev', 'd111111abcdef8.cloudfront.net'), desired('CNAME', 'api', API)], '300', false, true)).rejects.toThrow(
       /1 export refused, so nothing was pruned: dev\.example\.fi .*added by hand/
     )
-    expect(fake.at('dev')).toEqual([{ type: 'ALIAS', record: 'd309.cloudfront.net', note: undefined }])
+    expect(fake.at('dev')).toEqual([{ type: 'ALIAS', record: 'd111111abcdef8.cloudfront.net', note: undefined }])
     expect(fake.at('api').map((r) => r.type)).toEqual(['CNAME'])
   })
 
