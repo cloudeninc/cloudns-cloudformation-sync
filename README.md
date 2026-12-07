@@ -126,6 +126,31 @@ Notes are stamped on every sync, so records created by earlier versions are adop
 they are seen — there is nothing separate to run. Adoption is safe because a record is only stamped
 when an export currently claims it, and the tool is already overwriting that record's value.
 
+## Changing a record's type
+
+An export can change type, such as from `ClouDNS:ALIAS:api:example:org` to `ClouDNS:CNAME:api:example:org`.
+Prefer a CNAME everywhere but a zone apex. ClouDNS resolves an ALIAS target itself and keeps serving
+the addresses it found, so when the target moves to new IPs, as API Gateway domains do, an ALIAS goes
+on serving the old ones, while a CNAME follows at once.
+
+ClouDNS can't change a record's type (`mod-record` answers Success and keeps the old type), and
+it won't add a CNAME beside another record at the same host. So the sync deletes the old record and
+adds the new one straight after, and reports it as `REPLACE`:
+
+    REPLACE api.example.org ALIAS d-abc.execute-api.eu-west-1.amazonaws.com -> CNAME 300 d-abc.execute-api.eu-west-1.amazonaws.com
+
+The host has no record only between those two calls. If adding the new record fails, the old one is
+put back, note included. `--dry-run` shows the `REPLACE` without writing. A record is replaced only
+when it carries this tool's note and no export in the run still claims it. Otherwise the export is
+refused:
+
+- A colliding record without the note was added by hand. It is reported, never deleted: remove it
+  by hand, then sync again.
+- A CNAME at a zone apex is refused, since the apex holds SOA and NS records. Export an ALIAS there.
+
+A refused export doesn't stop the others, which still sync. The run then fails, without pruning, so
+that the deploy shows it.
+
 ## Pruning
 
 Pruning is opt-in, and scoped to the stacks named with `--stack` so that syncing one stack never
@@ -160,6 +185,7 @@ The project uses bun as its package manager and Node.js as its runtime.
 
     bun install        # install dependencies from bun.lock, and build
     bun run build      # compile src/ into lib/
+    bun run test       # the tests in test/, against a fake ClouDNS
     bun run ncucheck   # list available dependency upgrades
     bun run ncu        # apply them and reinstall
     bun publish        # build and publish to the npm registry

@@ -13,7 +13,7 @@
     "lib": "lib"
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "bun test",
     "build": "tsc",
     "prepare": "bun run build",
     "ncu": "bunx npm-check-updates -u && bun install",
