@@ -375,8 +375,8 @@ function typesCollide(a: string, b: string): boolean {
  * without ClouDNS.
  *
  * `wanted` holds the record keys every export in this run claims. A record of another type at the
- * same host is replaced only when this tool wrote it (its note) and no export still claims it: that
- * is an export that changed type, such as ALIAS to CNAME. A record added by hand, or one another
+ * same host is replaced only when this tool wrote it (its note) for the same stack, and no export in
+ * the run still claims it: that is an export that changed type, such as ALIAS to CNAME. A record added by hand, or one another
  * export still wants, is never touched; the export is refused instead, so a person can sort it out.
  */
 export function planRecord(records: CloudnsRecord[], desired: DesiredRecord, ttlValue: string, wanted: Set<string>): RecordAction {
@@ -413,6 +413,19 @@ export function planRecord(records: CloudnsRecord[], desired: DesiredRecord, ttl
     return {
       kind: 'refuse',
       reason: `${name} has ${describe(byHand)} without this tool's note, so it was added by hand; remove it by hand to let the ${type} in`,
+    }
+  }
+  /**
+   * Only the export's own stack can give a record up. A run with --stack sees no other stack's
+   * exports, so a record another stack wrote may still be claimed there even though nothing in this
+   * run claims it: the note proves the tool wrote it, not that its export is gone.
+   */
+  const otherStack = colliding.filter((record) => noteStackName(record) !== desired.stackName)
+  if (otherStack.length) {
+    const stacks = [...new Set(otherStack.map((record) => noteStackName(record) || '(unknown)'))].join(', ')
+    return {
+      kind: 'refuse',
+      reason: `${name} ${type} collides with ${describe(otherStack)} from stack ${stacks}; remove that export there, and its record (with --prune), first`,
     }
   }
   const stillWanted = colliding.filter((record) => wanted.has(recordKey(zoneName, record.host, record.type)))

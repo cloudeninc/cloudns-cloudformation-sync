@@ -141,11 +141,13 @@ adds the new one straight after, and reports it as `REPLACE`:
 
 The host has no record only between those two calls. If adding the new record fails, the old one is
 put back, note included. `--dry-run` shows the `REPLACE` without writing. A record is replaced only
-when it carries this tool's note and no export in the run still claims it. Otherwise the export is
-refused:
+when its note names the same stack as the export and no export in the run still claims it. Otherwise
+the export is refused:
 
 - A colliding record without the note was added by hand. It is reported, never deleted: remove it
   by hand, then sync again.
+- A colliding record another stack wrote may still be exported there, even if this run (limited by
+  `--stack`) doesn't see it. Remove that export first, and its record with `--prune`, then sync again.
 - A CNAME at a zone apex is refused, since the apex holds SOA and NS records. Export an ALIAS there.
 
 A refused export doesn't stop the others, which still sync. The run then fails, without pruning, so
