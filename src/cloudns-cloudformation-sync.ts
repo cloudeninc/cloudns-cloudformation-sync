@@ -65,7 +65,7 @@ interface Options {
   dryRun: boolean
 }
 
-interface DesiredRecord {
+export interface DesiredRecord {
   zoneName: string
   hostName: string
   type: string
@@ -76,7 +76,7 @@ interface DesiredRecord {
   exportName: string
 }
 
-interface CloudnsRecord {
+export interface CloudnsRecord {
   id: string
   host: string
   type: string
@@ -346,17 +346,47 @@ async function setRecordNote(
   zoneRecordsCache.delete(zoneName)
 }
 
-async function createOrUpdateCloudnsResource(
-  cloudnsUsername: string,
-  cloudnsPassword: string,
-  desired: DesiredRecord,
-  ttlValue: string,
-  dryRun: boolean
-): Promise<void> {
+/** An export this run won't write, for a reason a person has to resolve. Other exports still sync. */
+export class RefusedError extends Error {}
+
+/** What one export needs done to its record. */
+export type RecordAction =
+  | { kind: 'ok' | 'adopt' | 'update'; existing: CloudnsRecord }
+  | { kind: 'create' }
+  | { kind: 'replace'; replaced: CloudnsRecord[] }
+  | { kind: 'refuse'; reason: string }
+
+/** The key an export claims a record under, in prune's and replace's sense. */
+export function recordKey(zoneName: string, hostName: string, type: string): string {
+  return `${zoneName}|${hostName}|${type}`
+}
+
+/**
+ * Whether two record types can't share a host. A CNAME can have nothing beside it, so it collides
+ * with every other type, and every other type collides with a CNAME. ClouDNS refuses to add a record
+ * that collides ("The ALIAS record for ... is colliding with the new one you are trying to add").
+ */
+function typesCollide(a: string, b: string): boolean {
+  return a !== b && (a === 'CNAME' || b === 'CNAME')
+}
+
+/**
+ * Decides what an export needs, from the zone's records as they are now. Pure, so it can be tested
+ * without ClouDNS.
+ *
+ * `wanted` holds the record keys every export in this run claims. A record of another type at the
+ * same host is replaced only when this tool wrote it (its note) and no export still claims it: that
+ * is an export that changed type, such as ALIAS to CNAME. A record added by hand, or one another
+ * export still wants, is never touched; the export is refused instead, so a person can sort it out.
+ */
+export function planRecord(records: CloudnsRecord[], desired: DesiredRecord, ttlValue: string, wanted: Set<string>): RecordAction {
   const { zoneName, hostName, type, value } = desired
   const name = hostName ? `${hostName}.${zoneName}` : zoneName
 
-  const records = await listZoneRecords(cloudnsUsername, cloudnsPassword, zoneName)
+  if (type === 'CNAME' && !hostName) {
+    return { kind: 'refuse', reason: `${name} is the zone apex, where a CNAME can't go (the apex has SOA and NS records); export an ALIAS there` }
+  }
+
   /**
    * Match on host and type across the whole zone rather than trusting a filtered query's first
    * entry. Taking whichever record happened to come back first meant that a host with more than one
@@ -366,26 +396,73 @@ async function createOrUpdateCloudnsResource(
   if (matching.length > 1) {
     console.warn('WARN', name, type, 'has', matching.length, 'records; updating the first and leaving the rest')
   }
-  const existingRecord = matching[0]
-  const note = ownershipNote(desired.stackName, desired.exportName)
-
-  if (existingRecord && existingRecord.record === value && String(existingRecord.ttl) === String(ttlValue) && samePriority(existingRecord, desired)) {
-    if (existingRecord.note === note) {
-      console.log('OK', name, type, ttlValue, value, 'ZONE', zoneName, 'HOST', hostName)
-    } else {
+  const existing = matching[0]
+  if (existing) {
+    if (existing.record === value && String(existing.ttl) === String(ttlValue) && samePriority(existing, desired)) {
       // Adopts records created before ownership notes existed, and repairs a note that drifted.
-      console.log('ADOPT', name, type, ttlValue, value, 'ZONE', zoneName, 'HOST', hostName)
-      await setRecordNote(cloudnsUsername, cloudnsPassword, zoneName, existingRecord.id, note, dryRun)
+      return { kind: existing.note === ownershipNote(desired.stackName, desired.exportName) ? 'ok' : 'adopt', existing }
     }
-    return
+    return { kind: 'update', existing }
   }
 
-  if (existingRecord) {
-    console.log('UPDATE', name, type, ttlValue, value, 'ZONE', zoneName, 'HOST', hostName)
-    if (!dryRun) {
+  const colliding = records.filter((record) => record.host === hostName && typesCollide(record.type, type))
+  if (!colliding.length) return { kind: 'create' }
+
+  const byHand = colliding.filter((record) => noteStackName(record) === undefined)
+  if (byHand.length) {
+    return {
+      kind: 'refuse',
+      reason: `${name} has ${describe(byHand)} without this tool's note, so it was added by hand; remove it by hand to let the ${type} in`,
+    }
+  }
+  const stillWanted = colliding.filter((record) => wanted.has(recordKey(zoneName, record.host, record.type)))
+  if (stillWanted.length) {
+    return { kind: 'refuse', reason: `${name} ${type} collides with ${describe(stillWanted)}, which another export still claims` }
+  }
+  return { kind: 'replace', replaced: colliding }
+}
+
+function describe(records: CloudnsRecord[]): string {
+  return records.map((record) => `${record.type} ${record.record}`).join(', ')
+}
+
+/** Writes what planRecord decided. Throws when the export is refused or a write fails. */
+async function createOrUpdateCloudnsResource(
+  cloudnsUsername: string,
+  cloudnsPassword: string,
+  desired: DesiredRecord,
+  ttlValue: string,
+  wanted: Set<string>,
+  dryRun: boolean
+): Promise<void> {
+  const { zoneName, hostName, type, value } = desired
+  const name = hostName ? `${hostName}.${zoneName}` : zoneName
+  const note = ownershipNote(desired.stackName, desired.exportName)
+  const records = await listZoneRecords(cloudnsUsername, cloudnsPassword, zoneName)
+  const action = planRecord(records, desired, ttlValue, wanted)
+
+  switch (action.kind) {
+    case 'refuse':
+      console.log('REFUSE', name, type, value, 'ZONE', zoneName, 'HOST', hostName)
+      throw new RefusedError(action.reason)
+
+    case 'ok':
+      console.log('OK', name, type, ttlValue, value, 'ZONE', zoneName, 'HOST', hostName)
+      return
+
+    case 'adopt':
+      console.log('ADOPT', name, type, ttlValue, value, 'ZONE', zoneName, 'HOST', hostName)
+      await setRecordNote(cloudnsUsername, cloudnsPassword, zoneName, action.existing.id, note, dryRun)
+      return
+
+    case 'update': {
+      console.log('UPDATE', name, type, ttlValue, value, 'ZONE', zoneName, 'HOST', hostName)
+      if (dryRun) return
+      // mod-record changes the value, TTL and priority only: given another record-type, it answers
+      // Success and keeps the old type. A type change is a replace.
       const result = await cloudnsRestCall(cloudnsUsername, cloudnsPassword, 'POST', '/dns/mod-record.json', {
         'domain-name': zoneName,
-        'record-id': existingRecord.id,
+        'record-id': action.existing.id,
         host: hostName,
         'record-type': type,
         record: value,
@@ -393,26 +470,137 @@ async function createOrUpdateCloudnsResource(
         ...(desired.priority !== undefined ? { priority: desired.priority } : {}),
       })
       assertSuccess(result, 'Modify record')
-      await setRecordNote(cloudnsUsername, cloudnsPassword, zoneName, existingRecord.id, note, dryRun)
+      await setRecordNote(cloudnsUsername, cloudnsPassword, zoneName, action.existing.id, note, dryRun)
       await verifyRecord(cloudnsUsername, cloudnsPassword, desired, ttlValue)
+      return
     }
-    return
-  }
 
-  console.log('CREATE', name, type, ttlValue, value, 'ZONE', zoneName, 'HOST', hostName)
-  if (dryRun) return
+    case 'create':
+      console.log('CREATE', name, type, ttlValue, value, 'ZONE', zoneName, 'HOST', hostName)
+      if (dryRun) return
+      await addRecord(cloudnsUsername, cloudnsPassword, desired, ttlValue, note)
+      await verifyRecord(cloudnsUsername, cloudnsPassword, desired, ttlValue)
+      return
+
+    case 'replace':
+      console.log('REPLACE', name, describe(action.replaced), '->', type, ttlValue, value, 'ZONE', zoneName, 'HOST', hostName)
+      if (dryRun) return
+      await replaceRecords(cloudnsUsername, cloudnsPassword, desired, ttlValue, note, action.replaced)
+      return
+  }
+}
+
+/**
+ * Writes every export's record. A refused export (a CNAME at an apex, or one blocked by a record
+ * added by hand) doesn't stop the others, which still sync; the run fails at the end, before
+ * pruning, so the deploy shows it. Any other error stops the run at once, as before.
+ */
+export async function syncRecords(
+  cloudnsUsername: string,
+  cloudnsPassword: string,
+  desired: DesiredRecord[],
+  ttlValue: string,
+  dryRun: boolean,
+  prune = false
+): Promise<void> {
+  const wanted = new Set(desired.map((record) => recordKey(record.zoneName, record.hostName, record.type)))
+  const refused: string[] = []
+  for (const record of desired) {
+    try {
+      await createOrUpdateCloudnsResource(cloudnsUsername, cloudnsPassword, record, ttlValue, wanted, dryRun)
+    } catch (err) {
+      if (!(err instanceof RefusedError)) throw err
+      console.error('ERROR', err.message)
+      refused.push(err.message)
+    }
+  }
+  if (refused.length) {
+    throw new Error(`${refused.length} export${refused.length === 1 ? '' : 's'} refused${prune ? ', so nothing was pruned' : ''}: ${refused.join('; ')}`)
+  }
+}
+
+/** Forgets the cached zone listings, between tests. */
+export function clearZoneCache(): void {
+  zoneRecordsCache.clear()
+}
+
+async function addRecord(cloudnsUsername: string, cloudnsPassword: string, desired: DesiredRecord, ttlValue: string, note: string): Promise<void> {
   const result = await cloudnsRestCall(cloudnsUsername, cloudnsPassword, 'POST', '/dns/add-record.json', {
-    'domain-name': zoneName,
-    host: hostName,
-    'record-type': type,
-    record: value,
+    'domain-name': desired.zoneName,
+    host: desired.hostName,
+    'record-type': desired.type,
+    record: desired.value,
     ttl: ttlValue,
     ...(desired.priority !== undefined ? { priority: desired.priority } : {}),
   })
   assertSuccess(result, 'Add record')
+  zoneRecordsCache.delete(desired.zoneName)
   const createdId = result?.data?.id
-  if (createdId) await setRecordNote(cloudnsUsername, cloudnsPassword, zoneName, String(createdId), note, dryRun)
+  if (createdId) await setRecordNote(cloudnsUsername, cloudnsPassword, desired.zoneName, String(createdId), note, false)
+}
+
+/**
+ * Swaps records of another type for the export's record, such as an ALIAS for a CNAME.
+ *
+ * ClouDNS can't change a record's type, and won't add the new record while the old one collides, so
+ * the old ones go first and the new one is added straight after: the host is without a record only
+ * between those two calls. If the add fails, the old records are put back as they were, note
+ * included, so a failed switch leaves the host serving what it served before.
+ */
+async function replaceRecords(
+  cloudnsUsername: string,
+  cloudnsPassword: string,
+  desired: DesiredRecord,
+  ttlValue: string,
+  note: string,
+  replaced: CloudnsRecord[]
+): Promise<void> {
+  const { zoneName } = desired
+  const deleted: CloudnsRecord[] = []
+  try {
+    for (const record of replaced) {
+      const result = await cloudnsRestCall(cloudnsUsername, cloudnsPassword, 'POST', '/dns/delete-record.json', {
+        'domain-name': zoneName,
+        'record-id': record.id,
+      })
+      assertSuccess(result, 'Delete record')
+      deleted.push(record)
+    }
+    zoneRecordsCache.delete(zoneName)
+    await addRecord(cloudnsUsername, cloudnsPassword, desired, ttlValue, note)
+  } catch (err) {
+    zoneRecordsCache.delete(zoneName)
+    const restored: string[] = []
+    for (const record of deleted) {
+      try {
+        const old: DesiredRecord = {
+          zoneName,
+          hostName: record.host,
+          type: record.type,
+          value: record.record,
+          ...(record.priority !== undefined && record.priority !== null && record.priority !== '' ? { priority: String(record.priority) } : {}),
+          stackName: '',
+          exportName: '',
+        }
+        await addRecord(cloudnsUsername, cloudnsPassword, old, String(record.ttl), record.note || '')
+        restored.push(`${record.type} ${record.record}`)
+      } catch (restoreErr) {
+        console.error('ERROR could not restore', record.type, record.record, 'at', record.host || '(apex)', zoneName, '-', (restoreErr as Error).message)
+      }
+    }
+    const lost = deleted.length - restored.length
+    throw new Error(
+      `Replace failed: ${(err as Error).message}. ` +
+        (lost
+          ? `${lost} of the old records could NOT be put back; fix ${desired.hostName || '(apex)'}.${zoneName} by hand`
+          : restored.length
+            ? `Put back ${restored.join(', ')}`
+            : 'Nothing was deleted')
+    )
+  }
   await verifyRecord(cloudnsUsername, cloudnsPassword, desired, ttlValue)
+  const left = (await listZoneRecords(cloudnsUsername, cloudnsPassword, zoneName, true)).filter((record) => replaced.some((old) => old.id === record.id))
+  if (left.length) throw new Error(`Verification failed: ${describe(left)} still at ${desired.hostName}.${zoneName} after the replace`)
 }
 
 /**
@@ -455,7 +643,7 @@ async function pruneOrphans(
   stackScope: Set<string> | undefined,
   options: Options
 ): Promise<void> {
-  const desiredKeys = new Set(desired.map((record) => `${record.zoneName}|${record.hostName}|${record.type}`))
+  const desiredKeys = new Set(desired.map((record) => recordKey(record.zoneName, record.hostName, record.type)))
   const orphans: { zoneName: string; record: CloudnsRecord }[] = []
 
   for (const zoneName of zoneNames) {
@@ -463,7 +651,7 @@ async function pruneOrphans(
       const stack = noteStackName(record)
       if (stack === undefined) continue // not ours
       if (stackScope && !stackScope.has(stack)) continue // another stack's
-      if (desiredKeys.has(`${zoneName}|${record.host}|${record.type}`)) continue // still wanted
+      if (desiredKeys.has(recordKey(zoneName, record.host, record.type))) continue // still wanted
       orphans.push({ zoneName, record })
     }
   }
@@ -617,9 +805,7 @@ export async function main() {
     }
   }
 
-  for (const record of desired) {
-    await createOrUpdateCloudnsResource(options.username, cloudnsPassword, record, options.ttl, options.dryRun)
-  }
+  await syncRecords(options.username, cloudnsPassword, desired, options.ttl, options.dryRun, options.prune)
 
   if (!options.prune) return
 
