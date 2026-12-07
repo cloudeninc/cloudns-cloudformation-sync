@@ -51,6 +51,13 @@ describe('planRecord', () => {
     expect(action.kind === 'refuse' && action.reason).toContain('another export still claims')
   })
 
+  test('refuses to replace a record another stack wrote, which that stack may still export', () => {
+    const otherStack = record('10', 'api', 'ALIAS', API, 'managed-by=cloudns-cloudformation-sync stack=other-dev export=ClouDNS:ALIAS:api:example:fi')
+    const action = planRecord([otherStack], desired('CNAME', 'api', API), '300', none)
+    expect(action.kind).toBe('refuse')
+    expect(action.kind === 'refuse' && action.reason).toContain('from stack other-dev')
+  })
+
   test('refuses a CNAME at the zone apex', () => {
     const action = planRecord([], desired('CNAME', '', 'd123.cloudfront.net'), '300', none)
     expect(action.kind === 'refuse' && action.reason).toContain('apex')
@@ -182,9 +189,9 @@ describe('syncRecords against a fake ClouDNS', () => {
   test('a record added by hand is reported, not deleted, and the other exports still sync', async () => {
     const byHand = record('5', 'dev', 'ALIAS', 'd111111abcdef8.cloudfront.net')
     setup([byHand, OLD_ALIAS])
-    await expect(syncRecords('user', 'pw', [desired('CNAME', 'dev', 'd111111abcdef8.cloudfront.net'), desired('CNAME', 'api', API)], '300', false, true)).rejects.toThrow(
-      /1 export refused, so nothing was pruned: dev\.example\.fi .*added by hand/
-    )
+    await expect(
+      syncRecords('user', 'pw', [desired('CNAME', 'dev', 'd111111abcdef8.cloudfront.net'), desired('CNAME', 'api', API)], '300', false, true)
+    ).rejects.toThrow(/1 export refused, so nothing was pruned: dev\.example\.fi .*added by hand/)
     expect(fake.at('dev')).toEqual([{ type: 'ALIAS', record: 'd111111abcdef8.cloudfront.net', note: undefined }])
     expect(fake.at('api').map((r) => r.type)).toEqual(['CNAME'])
   })

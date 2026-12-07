@@ -64,8 +64,8 @@ export declare function recordKey(zoneName: string, hostName: string, type: stri
  * without ClouDNS.
  *
  * `wanted` holds the record keys every export in this run claims. A record of another type at the
- * same host is replaced only when this tool wrote it (its note) and no export still claims it: that
- * is an export that changed type, such as ALIAS to CNAME. A record added by hand, or one another
+ * same host is replaced only when this tool wrote it (its note) for the same stack, and no export in
+ * the run still claims it: that is an export that changed type, such as ALIAS to CNAME. A record added by hand, or one another
  * export still wants, is never touched; the export is refused instead, so a person can sort it out.
  */
 export declare function planRecord(records: CloudnsRecord[], desired: DesiredRecord, ttlValue: string, wanted: Set<string>): RecordAction;
